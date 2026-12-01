@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.2 — 2026-12-01
+
+**Standardized production detail policy** (fixes the missing-scopes
+strip observed live 2026-12-01: a broker 403's `missing_scopes` was
+stripped wholesale in production, so campus-classroom showed
+"deployment configuration problem" for a plain re-consent situation
+instead of its reconnect UX). Production error envelopes now keep the
+error class's declared `production_safe_detail_keys` — a remediation
+floor of stable identifiers and protocol codes (`oauth_error`,
+provider/integration/user_id/client_id uids, scope-name lists,
+`error_type`) — and strip everything else (internals, tracebacks, raw
+values). `ValidationError` field entries keep only
+field/code/message. All three JSON error handlers route through one
+policy helper; token errors keep their stricter `oauth_error`-only
+contract unchanged. Also adds the `UPSTREAM_GRANT_REVOKED` error
+constant for upstream-credential revocations (consumed by campus.auth's
+broker and campus-classroom's reconnect mapping).
+
 ## 0.5.0 — 2026-11-17
 
 **Breaking**: `InternalError.from_exception` no longer embeds

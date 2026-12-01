@@ -14,7 +14,7 @@ __all__ = (
 )
 
 
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 JsonValues = int | float | str | bool | None
 JsonList = list[JsonValues]
@@ -110,6 +110,14 @@ class ErrorConstant(str):
     AUTH_TOKEN_INVALID = "AUTH_TOKEN_INVALID"
     AUTH_INSUFFICIENT_SCOPE = "AUTH_INSUFFICIENT_SCOPE"
 
+    # Upstream-credential errors: the user's stored grant at an upstream
+    # provider (e.g. the google.classroom vault) was revoked or expired at
+    # the provider, so broker releases cannot proceed until the user
+    # re-consents via the integration connect flow. Remediation is the
+    # USER's (reconnect), not an operator's — clients key their reconnect
+    # UX on this code; details carry provider/integration/user_id only.
+    UPSTREAM_GRANT_REVOKED = "UPSTREAM_GRANT_REVOKED"
+
     # Additional specific error codes can be added here as needed
 
 
@@ -124,6 +132,25 @@ class APIError(Exception):
     error_code: ErrorConstant
     details: JsonDict
     headers: dict[str, str]
+
+    # Detail keys that are safe to expose to clients in production
+    # (the standardized detail-stripping policy, see
+    # `production_safe_details`): stable identifiers and remediation
+    # metadata only — no internals, no tracebacks, no raw values.
+    # Error classes may narrow or widen this set for their own details.
+    production_safe_detail_keys: ClassVar[frozenset[str]] = frozenset({
+        "oauth_error",           # RFC 6749/8628 protocol code (fixed enum)
+        "provider",              # upstream provider string (e.g. "google")
+        "integration",           # integration slug (e.g. "classroom")
+        "user_id",               # campus user id (the school email uid)
+        "client_id",             # OAuth client id
+        "missing_scopes",        # scope URLs the grant lacks (re-consent UX)
+        "requested_scopes",      # scope URLs the caller asked for
+        "disallowed_scopes",     # scope URLs beyond an allowlist/cap
+        "error_type",            # exception class name (from_exception)
+        "errors",                # field-error entries (scrubbed to
+                                 # field/code/message by _scrub_detail_value)
+    })
 
     def __init__(
             self,
@@ -181,6 +208,66 @@ class APIError(Exception):
         return {"error": error_obj}
 
 
+def production_safe_details(err) -> JsonDict | None:
+    """Production-safe view of an error's details (standardized policy).
+
+    Production error envelopes must not echo raise-site details wholesale
+    (they may carry internals or PII), but stripping details outright also
+    strips the remediation payloads clients key their UX on — e.g. a broker
+    403's ``missing_scopes``, without which a "reconnect to grant scopes"
+    prompt degrades to a scary generic failure (observed live 2026-12-01:
+    campus-classroom students saw "deployment configuration problem" for a
+    plain re-consent situation).
+
+    The policy is declarative and centralized: every error class declares
+    the detail keys that are safe to expose via its
+    ``production_safe_detail_keys`` attribute (APIError defaults to the
+    remediation-safe floor above); this function keeps only those keys.
+    Everything else — internals, tracebacks, raw values — stays in the
+    server log line. Errors pass through ``_scrub_detail_value`` so even
+    kept keys cannot smuggle raw field values (PII) through nested dicts.
+
+    Returns None when nothing survives, so callers can omit ``details``
+    from the envelope entirely.
+    """
+    keys = getattr(err, "production_safe_detail_keys", frozenset())
+    details = getattr(err, "details", None) or {}
+    safe: JsonDict = {}
+    # The RFC 6749 protocol code is a first-class member of OAuthError
+    # (err.error); OAuthError.to_dict(envelope_format=True) injects it
+    # into the envelope's details — so the policy seeds it from the
+    # object when the class declares it safe, and raw ``oauth_error``
+    # detail kwargs never override the canonical enum value.
+    if "oauth_error" in keys and getattr(err, "error", None):
+        safe["oauth_error"] = err.error
+    for key, value in details.items():
+        if key in keys and key != "oauth_error":
+            safe[key] = _scrub_detail_value(key, value)
+    return safe or None
+
+
+def _scrub_detail_value(key: str, value: Any) -> Any:
+    """Scrub a kept detail value against embedded raw data (PII).
+
+    ``errors`` arrays (field validation entries) keep only their
+    descriptive members — field, code, message — never raw submitted
+    values: field errors are for the client to fix their own input, and
+    the offending value is exactly the PII the policy excludes.
+    """
+    if key == "errors" and isinstance(value, list):
+        return [
+            {
+                k: entry[k]
+                for k in ("field", "code", "message")
+                if k in entry
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in value
+        ]
+    return value
+
+
 class OAuthError(Exception):
     """Base class for all OAuth errors.
 
@@ -194,6 +281,14 @@ class OAuthError(Exception):
     error_description: str
     error_uri: str | None
     details: JsonDict
+
+    # Strict allowlist (narrower than APIError's floor): OAuth error
+    # details may carry caller-supplied extras (token-endpoint requests
+    # are unauthenticated), so only the fixed protocol code survives
+    # production stripping — the long-standing token-endpoint contract.
+    production_safe_detail_keys: ClassVar[frozenset[str]] = frozenset({
+        "oauth_error",
+    })
 
     def __init__(
             self,

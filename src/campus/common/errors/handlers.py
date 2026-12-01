@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 from campus.common.utils import url
 
 from . import api_errors, auth_errors, token_errors
-from .base import JsonDict
+from .base import JsonDict, production_safe_details
 
 if TYPE_CHECKING:
     # Annotation-only names. Do NOT merge these into module-level runtime
@@ -104,6 +104,30 @@ def log_error_by_status(
         logger.info("%s in %s: %s", label, module, err)
 
 
+def _apply_detail_policy(err, err_dict: JsonDict) -> None:
+    """Apply the standardized production details policy in place.
+
+    Production envelopes carry only the error's declared
+    production-safe detail keys (see base.production_safe_details) —
+    remediation metadata without internals, tracebacks or raw values.
+    Development envelopes keep details as raised.
+
+    All three JSON error handlers route through this one helper so the
+    policy lives in exactly one place (a 403's missing_scopes, previously
+    stripped wholesale in production, is what lets campus-classroom
+    render its reconnect UX instead of a generic failure).
+    """
+    from campus.common import env  # deferred (#861), same as callers
+
+    if env.ENV != env.PRODUCTION:
+        return
+    safe = production_safe_details(err)
+    if safe:
+        err_dict["error"]["details"] = safe
+    else:
+        err_dict["error"].pop("details", None)
+
+
 def handle_authorization_error(
         err: auth_errors.AuthorizationError
 ) -> werkzeug.Response | tuple[JsonDict, int]:
@@ -144,10 +168,9 @@ def handle_authorization_error(
         # API request - return JSON error response
         # Use envelope format for API consistency
         err_dict = err.to_dict(envelope_format=True)
-        from campus.common import env
-        # Remove details in production for security reasons
-        if env.ENV == env.PRODUCTION:
-            err_dict["error"].pop("details", None)
+        # Standardized production detail policy: declared-safe keys
+        # survive (oauth_error), everything else is stripped.
+        _apply_detail_policy(err, err_dict)
         # Return appropriate status code from the error
         return err_dict, err.status_code
 
@@ -198,10 +221,11 @@ def handle_api_error(
     """
     log_error_by_status(err)
     err_dict = err.to_dict()
-    from campus.common import env
-    # Remove traceback and sensitive details in production for security reasons
-    if env.ENV == env.PRODUCTION:
-        err_dict["error"].pop("details", None)
+    # Standardized production detail policy: declared-safe keys survive
+    # (missing_scopes, provider/integration/user_id uids, oauth_error),
+    # everything else is stripped — tracebacks never reach production
+    # here regardless (to_dict attaches them only for dev 5xx).
+    _apply_detail_policy(err, err_dict)
     if err.headers:
         return err_dict, err.status_code, err.headers
     return err_dict, err.status_code
@@ -220,21 +244,15 @@ def handle_token_error(
     """
     log_error_by_status(err)
     err_dict = err.to_dict(envelope_format=True)
-    from campus.common import env
-    # Production strips richer details: oauth_error_description only echoes
-    # the message, and caller-supplied extras may carry internals. The
-    # RFC 6749/8628 protocol code itself is a fixed enum string that
-    # clients key their retry logic on (device-code polling distinguishes
-    # authorization_pending from slow_down/expired_token), so it survives
-    # the strip — without it the token endpoint violates its documented
-    # contract in production.
-    if env.ENV == env.PRODUCTION:
-        details = err_dict["error"].get("details") or {}
-        oauth_error = details.get("oauth_error")
-        if oauth_error:
-            err_dict["error"]["details"] = {"oauth_error": oauth_error}
-        else:
-            err_dict["error"].pop("details", None)
+    # Standardized production detail policy (TokenError declares only
+    # oauth_error — stricter than APIError's floor): the RFC 6749/8628
+    # protocol code is a fixed enum string that clients key their retry
+    # logic on (device-code polling distinguishes authorization_pending
+    # from slow_down/expired_token), so it survives the strip — without
+    # it the token endpoint violates its documented contract in
+    # production. oauth_error_description only echoes the message and
+    # caller-supplied extras may carry internals; both are stripped.
+    _apply_detail_policy(err, err_dict)
     return err_dict, err.status_code
 
 
